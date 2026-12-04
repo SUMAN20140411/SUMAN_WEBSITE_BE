@@ -1,7 +1,38 @@
 import { factories, type Core } from '@strapi/strapi';
-import { validateIntakeFiles, type ValidatedFiles } from '../domain/files';
+import { allowPasswordHashOnce } from '../content-types/test-request/lifecycles';
+import { verifyAdminAccess } from '../domain/access';
+import {
+  createHistoryEntry,
+  customerSafeHistory,
+  formatDateOnly,
+  isTestRequestStatus,
+  matchesAdminSearch,
+  normalizeStatusHistory,
+  parseAdminUpdatePayload,
+  serializeAdminDetail,
+  serializeAdminSummary,
+  serializeFileList,
+  sortAdminRows,
+  TEST_REQUEST_STATUSES,
+  type AdminRequestRow,
+  type MediaFileRecord,
+  type TestRequestStatus,
+} from '../domain/admin';
+import {
+  resolveDownloadTarget,
+  validateIntakeFiles,
+  validateResultFiles,
+  type ResolvedDownload,
+  type ValidatedFiles,
+} from '../domain/files';
 import { message, localeOf, type Locale } from '../domain/messages';
-import { sendTestRequestEmails } from '../domain/notify';
+import {
+  sendPasswordResetEmail,
+  sendResultsUploadedEmail,
+  sendStatusUpdateEmail,
+  sendTestRequestEmails,
+  type EmailDeliveryResult,
+} from '../domain/notify';
 import {
   DUMMY_PASSWORD_HASH,
   generatePassword,
@@ -16,6 +47,24 @@ const UID = 'api::test-request.test-request';
 const EQUIPMENT_UID = 'api::test-equipment.test-equipment';
 const CREATE_ATTEMPTS = 5;
 
+const DETAIL_POPULATE = {
+  test_equipments: true,
+  sample: { populate: { specs: true } },
+  report: true,
+  client: true,
+  businessRegistrationFile: true,
+  applicationFiles: true,
+  resultFiles: true,
+} as const;
+
+const SUMMARY_POPULATE = {
+  test_equipments: true,
+  sample: true,
+  report: true,
+  client: true,
+  resultFiles: true,
+} as const;
+
 type EquipmentRow = {
   documentId?: string;
   name?: string | null;
@@ -27,8 +76,13 @@ type SavedRequest = {
   receiptNo?: string;
   status?: string;
   receivedDate?: string | Date | null;
+  sampleReceivedDate?: string | Date | null;
+  confirmedCompletionDate?: string | Date | null;
+  completedDate?: string | Date | null;
+  statusHistory?: unknown;
   sample?: { sampleName?: string | null } | null;
   client?: { companyName?: string | null } | null;
+  resultFiles?: MediaFileRecord[] | null;
   accessPasswordHash?: string | null;
 };
 
@@ -37,7 +91,17 @@ type UploadService = {
     data: Record<string, unknown>;
     files: unknown;
   }) => Promise<unknown[]>;
-  remove: (file: { id?: number | string; provider?: string; formats?: Record<string, unknown> }) => Promise<unknown>;
+  remove: (file: {
+    id?: number | string;
+    provider?: string | null;
+    formats?: Record<string, unknown> | null;
+  }) => Promise<unknown>;
+};
+
+export type DownloadPayload = {
+  target: ResolvedDownload;
+  name: string;
+  mime: string;
 };
 
 export default factories.createCoreService(UID, ({ strapi }) => ({
@@ -128,10 +192,21 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
 
     const row = (await strapi.db.query(UID).findOne({
       where: { receiptNo },
-      select: ['receiptNo', 'status', 'receivedDate', 'accessPasswordHash'],
+      select: [
+        'documentId',
+        'receiptNo',
+        'status',
+        'receivedDate',
+        'sampleReceivedDate',
+        'confirmedCompletionDate',
+        'completedDate',
+        'statusHistory',
+        'accessPasswordHash',
+      ],
       populate: {
         sample: true,
         client: true,
+        resultFiles: true,
       },
     })) as SavedRequest | null;
 
@@ -149,13 +224,616 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
       value: {
         receiptNo: row.receiptNo,
         status: row.status,
-        receivedDate: dateOnly(row.receivedDate),
-        sampleName: row.sample?.sampleName,
-        companyName: row.client?.companyName,
+        receivedDate: formatDateOnly(row.receivedDate),
+        sampleReceivedDate: formatDateOnly(row.sampleReceivedDate),
+        confirmedCompletionDate: formatDateOnly(row.confirmedCompletionDate),
+        completedDate: formatDateOnly(row.completedDate),
+        sampleName: row.sample?.sampleName ?? '',
+        companyName: row.client?.companyName ?? '',
+        resultFiles: serializeFileList(row.resultFiles),
+        statusHistory: customerSafeHistory(row.statusHistory),
+      },
+    };
+  },
+
+  async statusDownloadFile(
+    body: unknown,
+    fileIdRaw: unknown
+  ): Promise<{ ok: true; value: DownloadPayload } | Failure> {
+    const record = asRecord(body);
+    const locale = localeOf(record.locale);
+    const receiptNo = typeof record.receiptNo === 'string' ? record.receiptNo.trim() : '';
+    const password = typeof record.password === 'string' ? record.password : '';
+    if (!receiptNo || !password.trim()) {
+      return {
+        ok: false,
+        status: 400,
+        message: message(locale, 'statusMissing'),
+      };
+    }
+
+    const fileId = parsePositiveInt(fileIdRaw, 0);
+    if (!fileId) {
+      return {
+        ok: false,
+        status: 404,
+        message: message(locale, 'fileNotFound'),
+      };
+    }
+
+    const row = (await strapi.db.query(UID).findOne({
+      where: { receiptNo },
+      select: ['receiptNo', 'accessPasswordHash'],
+      populate: {
+        resultFiles: true,
+      },
+    })) as SavedRequest | null;
+
+    const matches = verifyPassword(password, row?.accessPasswordHash || DUMMY_PASSWORD_HASH);
+    if (!row?.accessPasswordHash || !matches) {
+      return {
+        ok: false,
+        status: 401,
+        message: message(locale, 'statusAuth'),
+      };
+    }
+
+    const matchedFile = (row.resultFiles ?? []).find((file) => Number(file?.id) === fileId);
+    if (!matchedFile) {
+      return {
+        ok: false,
+        status: 404,
+        message: message(locale, 'fileNotFound'),
+      };
+    }
+
+    const target = resolveDownloadTarget(strapi.dirs.static.public, matchedFile.url);
+    if (!target) {
+      return {
+        ok: false,
+        status: 404,
+        message: message(locale, 'fileNotFound'),
+      };
+    }
+
+    return {
+      ok: true,
+      value: {
+        target,
+        name: (matchedFile.name || '').trim() || `result_${fileId}`,
+        mime: (matchedFile.mime || '').trim() || 'application/octet-stream',
+      },
+    };
+  },
+
+  async adminList(
+    ip: string,
+    password: string,
+    query: Record<string, unknown>
+  ): Promise<{ ok: true; value: Record<string, unknown> } | Failure> {
+    const locale = localeOf(query.locale);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const page = parsePositiveInt(query.page, 1);
+    const perPage = Math.min(parsePositiveInt(query.per_page, 10), 50);
+    const statusFilter = typeof query.status === 'string' ? query.status.trim() : 'all';
+    const search = typeof query.search === 'string' ? query.search.trim() : '';
+
+    const rows = (await strapi.documents(UID).findMany({
+      populate: SUMMARY_POPULATE as any,
+    })) as unknown as AdminRequestRow[];
+
+    const counts: Record<'total' | TestRequestStatus, number> = {
+      total: rows.length,
+      received: 0,
+      sample_received: 0,
+      in_progress: 0,
+      on_hold: 0,
+      completed: 0,
+      cancelled: 0,
+    };
+    for (const row of rows) {
+      if (isTestRequestStatus(row.status)) {
+        counts[row.status] += 1;
+      }
+    }
+
+    const filtered = rows.filter((row) => {
+      if (statusFilter && statusFilter !== 'all' && row.status !== statusFilter) {
+        return false;
+      }
+      return matchesAdminSearch(row, search);
+    });
+
+    const sorted = sortAdminRows(filtered, query.sort);
+    const total = sorted.length;
+    const totalPages = Math.max(1, Math.ceil(total / perPage));
+    const safePage = Math.min(page, totalPages);
+    const start = (safePage - 1) * perPage;
+    const items = sorted.slice(start, start + perPage).map(serializeAdminSummary);
+
+    return {
+      ok: true,
+      value: {
+        page: safePage,
+        per_page: perPage,
+        total,
+        total_pages: totalPages,
+        counts,
+        items,
+      },
+    };
+  },
+
+  async adminDetail(
+    ip: string,
+    password: string,
+    documentId: string,
+    localeRaw?: unknown
+  ): Promise<{ ok: true; value: ReturnType<typeof serializeAdminDetail> } | Failure> {
+    const locale = localeOf(localeRaw);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const row = await findAdminRow(strapi, documentId);
+    if (!row) {
+      return { ok: false, status: 404, message: message(locale, 'requestNotFound') };
+    }
+
+    return { ok: true, value: serializeAdminDetail(row) };
+  },
+
+  async adminUpdate(
+    ip: string,
+    password: string,
+    documentId: string,
+    body: unknown
+  ): Promise<
+    | {
+        ok: true;
+        value: {
+          request: ReturnType<typeof serializeAdminDetail>;
+          emailDelivery?: EmailDeliveryResult;
+        };
+      }
+    | Failure
+  > {
+    const record = asRecord(body);
+    const locale = localeOf(record.locale);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const parsed = parseAdminUpdatePayload(body, locale);
+    if (!parsed.ok) return parsed as Failure;
+
+    const existing = await findAdminRow(strapi, documentId);
+    if (!existing) {
+      return { ok: false, status: 404, message: message(locale, 'requestNotFound') };
+    }
+
+    const payload = parsed.value;
+    const prevStatus = isTestRequestStatus(existing.status) ? existing.status : 'received';
+    const nextStatus = payload.status ?? prevStatus;
+    const today = seoulStamp().iso;
+
+    const nextSampleReceivedDate =
+      payload.sampleReceivedDate !== undefined
+        ? payload.sampleReceivedDate
+        : nextStatus === 'sample_received' && !formatDateOnly(existing.sampleReceivedDate)
+          ? today
+          : formatDateOnly(existing.sampleReceivedDate) || null;
+
+    const nextConfirmedCompletionDate =
+      payload.confirmedCompletionDate !== undefined
+        ? payload.confirmedCompletionDate
+        : formatDateOnly(existing.confirmedCompletionDate) || null;
+
+    const nextCompletedDate =
+      payload.completedDate !== undefined
+        ? payload.completedDate
+        : nextStatus === 'completed' && !formatDateOnly(existing.completedDate)
+          ? today
+          : formatDateOnly(existing.completedDate) || null;
+
+    const history = normalizeStatusHistory(existing.statusHistory);
+    const statusChanged = nextStatus !== prevStatus;
+    const scheduleChanged =
+      (nextSampleReceivedDate || '') !== formatDateOnly(existing.sampleReceivedDate) ||
+      (nextConfirmedCompletionDate || '') !== formatDateOnly(existing.confirmedCompletionDate) ||
+      (nextCompletedDate || '') !== formatDateOnly(existing.completedDate);
+
+    if (statusChanged) {
+      history.push(
+        createHistoryEntry({
+          action: 'status_changed',
+          fromStatus: prevStatus,
+          toStatus: nextStatus,
+        })
+      );
+    }
+
+    if (scheduleChanged) {
+      const parts: string[] = [];
+      if ((nextSampleReceivedDate || '') !== formatDateOnly(existing.sampleReceivedDate)) {
+        parts.push(`sampleReceivedDate=${nextSampleReceivedDate || '-'}`);
+      }
+      if (
+        (nextConfirmedCompletionDate || '') !== formatDateOnly(existing.confirmedCompletionDate)
+      ) {
+        parts.push(`confirmedCompletionDate=${nextConfirmedCompletionDate || '-'}`);
+      }
+      if ((nextCompletedDate || '') !== formatDateOnly(existing.completedDate)) {
+        parts.push(`completedDate=${nextCompletedDate || '-'}`);
+      }
+      history.push(
+        createHistoryEntry({
+          action: 'schedule_updated',
+          detail: parts.join(', '),
+        })
+      );
+    }
+
+    try {
+      await strapi.documents(UID).update({
+        documentId,
+        data: {
+          status: nextStatus,
+          sampleReceivedDate: nextSampleReceivedDate,
+          confirmedCompletionDate: nextConfirmedCompletionDate,
+          completedDate: nextCompletedDate,
+          statusHistory: history,
+        } as any,
+      });
+    } catch (error) {
+      strapi.log.error(`Failed to update test request ${documentId}.`);
+      strapi.log.error(error);
+      return { ok: false, status: 500, message: message(locale, 'updateFailed') };
+    }
+
+    let emailDelivery: EmailDeliveryResult | undefined;
+    if (payload.notifyRequester && existing.client?.email && existing.receiptNo) {
+      emailDelivery = await sendStatusUpdateEmail(strapi, {
+        to: existing.client.email,
+        locale: existing.locale === 'en' ? 'en' : 'ko',
+        receiptNo: existing.receiptNo,
+        status: nextStatus,
+        sampleReceivedDate: nextSampleReceivedDate || undefined,
+        confirmedCompletionDate: nextConfirmedCompletionDate || undefined,
+        completedDate: nextCompletedDate || undefined,
+      });
+    }
+
+    const updated = await findAdminRow(strapi, documentId);
+    if (!updated) {
+      return { ok: false, status: 500, message: message(locale, 'updateFailed') };
+    }
+
+    return {
+      ok: true,
+      value: {
+        request: serializeAdminDetail(updated),
+        ...(emailDelivery ? { emailDelivery } : {}),
+      },
+    };
+  },
+
+  async adminUploadResults(
+    ip: string,
+    password: string,
+    documentId: string,
+    body: unknown,
+    rawFiles?: Record<string, unknown>
+  ): Promise<
+    | {
+        ok: true;
+        value: {
+          request: ReturnType<typeof serializeAdminDetail>;
+          uploadedCount: number;
+          emailDelivery?: EmailDeliveryResult;
+        };
+      }
+    | Failure
+  > {
+    const record = asRecord(body);
+    const locale = localeOf(record.locale);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const existing = await findAdminRow(strapi, documentId);
+    if (!existing) {
+      return { ok: false, status: 404, message: message(locale, 'requestNotFound') };
+    }
+
+    const existingCount = Array.isArray(existing.resultFiles) ? existing.resultFiles.length : 0;
+    const filesResult = validateResultFiles(rawFiles, existingCount, locale);
+    if (!filesResult.ok) return filesResult as Failure;
+
+    const uploadService = strapi.plugin('upload').service('upload') as UploadService;
+    const uploaded: Array<{
+      id?: number | string;
+      provider?: string | null;
+      formats?: Record<string, unknown> | null;
+    }> = [];
+
+    try {
+      const createdFiles = await uploadService.upload({
+        data: {
+          ref: UID,
+          refId: documentId,
+          field: 'resultFiles',
+          fileInfo: filesResult.value.map((item) => ({ name: item.safeName })),
+        },
+        files: filesResult.value.map((item) => item.uploadFile),
+      });
+      if (Array.isArray(createdFiles)) {
+        uploaded.push(...(createdFiles as typeof uploaded));
+      }
+    } catch (error) {
+      strapi.log.error(`Failed to upload result files for test request ${documentId}.`);
+      strapi.log.error(error);
+      await Promise.allSettled(
+        uploaded
+          .filter((entry) => entry && entry.id !== undefined)
+          .map((entry) => uploadService.remove(entry))
+      );
+      if (isClientUploadError(error)) {
+        return { ok: false, status: 400, message: message(locale, 'fileUploadInvalid') };
+      }
+      return { ok: false, status: 500, message: message(locale, 'updateFailed') };
+    }
+
+    const fileNames = filesResult.value.map((item) => item.safeName);
+    const history = normalizeStatusHistory(existing.statusHistory);
+    history.push(
+      createHistoryEntry({
+        action: 'results_uploaded',
+        detail: fileNames.join(', '),
+      })
+    );
+
+    try {
+      await strapi.documents(UID).update({
+        documentId,
+        data: { statusHistory: history } as any,
+      });
+    } catch (error) {
+      strapi.log.error(`Uploaded results for ${documentId}, but failed to save statusHistory.`);
+      strapi.log.error(error);
+    }
+
+    const notifyRequester =
+      record.notifyRequester === true || record.notifyRequester === 'true';
+    let emailDelivery: EmailDeliveryResult | undefined;
+    if (notifyRequester && existing.client?.email && existing.receiptNo) {
+      emailDelivery = await sendResultsUploadedEmail(strapi, {
+        to: existing.client.email,
+        locale: existing.locale === 'en' ? 'en' : 'ko',
+        receiptNo: existing.receiptNo,
+        fileNames,
+      });
+    }
+
+    const updated = await findAdminRow(strapi, documentId);
+    if (!updated) {
+      return { ok: false, status: 500, message: message(locale, 'updateFailed') };
+    }
+
+    return {
+      ok: true,
+      value: {
+        request: serializeAdminDetail(updated),
+        uploadedCount: filesResult.value.length,
+        ...(emailDelivery ? { emailDelivery } : {}),
+      },
+    };
+  },
+
+  async adminDeleteResultFile(
+    ip: string,
+    password: string,
+    documentId: string,
+    fileIdRaw: unknown,
+    localeRaw?: unknown
+  ): Promise<
+    { ok: true; value: { request: ReturnType<typeof serializeAdminDetail> } } | Failure
+  > {
+    const locale = localeOf(localeRaw);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const fileId = parsePositiveInt(fileIdRaw, 0);
+    if (!fileId) {
+      return { ok: false, status: 404, message: message(locale, 'fileNotFound') };
+    }
+
+    const existing = await findAdminRow(strapi, documentId);
+    if (!existing) {
+      return { ok: false, status: 404, message: message(locale, 'requestNotFound') };
+    }
+
+    const matched = (existing.resultFiles ?? []).find((file) => Number(file?.id) === fileId);
+    if (!matched) {
+      return { ok: false, status: 404, message: message(locale, 'fileNotFound') };
+    }
+
+    const uploadService = strapi.plugin('upload').service('upload') as UploadService;
+    try {
+      await uploadService.remove({
+        id: matched.id,
+        provider: matched.provider ?? undefined,
+        formats: matched.formats ?? undefined,
+      });
+    } catch (error) {
+      strapi.log.error(`Failed to delete result file ${fileId} from ${documentId}.`);
+      strapi.log.error(error);
+      return { ok: false, status: 500, message: message(locale, 'deleteFailed') };
+    }
+
+    const history = normalizeStatusHistory(existing.statusHistory);
+    history.push(
+      createHistoryEntry({
+        action: 'result_deleted',
+        detail: (matched.name || '').trim() || `file_${fileId}`,
+      })
+    );
+
+    try {
+      await strapi.documents(UID).update({
+        documentId,
+        data: { statusHistory: history } as any,
+      });
+    } catch (error) {
+      strapi.log.error(`Deleted file ${fileId} from ${documentId}, but failed to save history.`);
+      strapi.log.error(error);
+    }
+
+    const updated = await findAdminRow(strapi, documentId);
+    if (!updated) {
+      return { ok: false, status: 500, message: message(locale, 'deleteFailed') };
+    }
+
+    return { ok: true, value: { request: serializeAdminDetail(updated) } };
+  },
+
+  async adminResetPassword(
+    ip: string,
+    password: string,
+    documentId: string,
+    localeRaw?: unknown
+  ): Promise<
+    | {
+        ok: true;
+        value: {
+          request: ReturnType<typeof serializeAdminDetail>;
+          email: string;
+          emailDelivery: EmailDeliveryResult;
+        };
+      }
+    | Failure
+  > {
+    const locale = localeOf(localeRaw);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const existing = await findAdminRow(strapi, documentId);
+    if (!existing) {
+      return { ok: false, status: 404, message: message(locale, 'requestNotFound') };
+    }
+
+    const newPassword = generatePassword();
+    const newHash = hashPassword(newPassword);
+    const history = normalizeStatusHistory(existing.statusHistory);
+    history.push(
+      createHistoryEntry({
+        action: 'password_reset',
+        detail: existing.client?.email || undefined,
+      })
+    );
+
+    const revokeUnlock = allowPasswordHashOnce(newHash);
+    try {
+      await strapi.documents(UID).update({
+        documentId,
+        data: {
+          accessPasswordHash: newHash,
+          statusHistory: history,
+        } as any,
+      });
+    } catch (error) {
+      strapi.log.error(`Failed to reset password for test request ${documentId}.`);
+      strapi.log.error(error);
+      return { ok: false, status: 500, message: message(locale, 'updateFailed') };
+    } finally {
+      revokeUnlock();
+    }
+
+    const recipient = existing.client?.email ?? '';
+    const emailDelivery =
+      recipient && existing.receiptNo
+        ? await sendPasswordResetEmail(strapi, {
+            to: recipient,
+            locale: existing.locale === 'en' ? 'en' : 'ko',
+            receiptNo: existing.receiptNo,
+            password: newPassword,
+          })
+        : { sent: false, skipped: true };
+
+    const updated = await findAdminRow(strapi, documentId);
+    if (!updated) {
+      return { ok: false, status: 500, message: message(locale, 'updateFailed') };
+    }
+
+    return {
+      ok: true,
+      value: {
+        request: serializeAdminDetail(updated),
+        email: recipient,
+        emailDelivery,
+      },
+    };
+  },
+
+  async adminDownloadFile(
+    ip: string,
+    password: string,
+    documentId: string,
+    fileIdRaw: unknown,
+    localeRaw?: unknown
+  ): Promise<{ ok: true; value: DownloadPayload } | Failure> {
+    const locale = localeOf(localeRaw);
+    const denied = verifyAdminAccess(ip, password, locale);
+    if (denied) return denied;
+
+    const fileId = parsePositiveInt(fileIdRaw, 0);
+    if (!fileId) {
+      return { ok: false, status: 404, message: message(locale, 'fileNotFound') };
+    }
+
+    const existing = await findAdminRow(strapi, documentId);
+    if (!existing) {
+      return { ok: false, status: 404, message: message(locale, 'requestNotFound') };
+    }
+
+    const candidates: MediaFileRecord[] = [
+      ...(existing.businessRegistrationFile ? [existing.businessRegistrationFile] : []),
+      ...(Array.isArray(existing.applicationFiles) ? existing.applicationFiles : []),
+      ...(Array.isArray(existing.resultFiles) ? existing.resultFiles : []),
+    ];
+
+    const matched = candidates.find((file) => Number(file?.id) === fileId);
+    if (!matched) {
+      return { ok: false, status: 404, message: message(locale, 'fileNotFound') };
+    }
+
+    const target = resolveDownloadTarget(strapi.dirs.static.public, matched.url);
+    if (!target) {
+      return { ok: false, status: 404, message: message(locale, 'fileNotFound') };
+    }
+
+    return {
+      ok: true,
+      value: {
+        target,
+        name: (matched.name || '').trim() || `attachment_${fileId}`,
+        mime: (matched.mime || '').trim() || 'application/octet-stream',
       },
     };
   },
 }));
+
+async function findAdminRow(
+  strapi: Core.Strapi,
+  documentId: string
+): Promise<AdminRequestRow | null> {
+  const trimmed = (documentId || '').trim();
+  if (!trimmed) return null;
+  const row = await strapi.documents(UID).findOne({
+    documentId: trimmed,
+    populate: DETAIL_POPULATE as any,
+  });
+  return (row as unknown as AdminRequestRow | null) ?? null;
+}
 
 async function publishedEquipment(strapi: Core.Strapi, equipmentIds: string[]) {
   const rows = (await strapi.db.query(EQUIPMENT_UID).findMany({
@@ -201,6 +879,12 @@ async function createRequest(
 ): Promise<{ ok: true; receiptNo: string; documentId: string } | Failure> {
   const receivedDate = seoulStamp().iso;
   const receiptNumbers = strapi.service(UID) as { nextReceiptNo: () => Promise<string> };
+  const initialHistory = [
+    createHistoryEntry({
+      action: 'created',
+      toStatus: 'received',
+    }),
+  ];
   let lastError: unknown;
   for (let attempt = 0; attempt < CREATE_ATTEMPTS; attempt += 1) {
     const receiptNo = await receiptNumbers.nextReceiptNo();
@@ -211,6 +895,7 @@ async function createRequest(
           accessPasswordHash: passwordHash,
           status: 'received',
           receivedDate,
+          statusHistory: initialHistory,
           locale: value.locale,
           test_equipments: {
             connect: value.equipmentIds.map((documentId) => ({
@@ -223,7 +908,7 @@ async function createRequest(
           client: value.client,
           privacyConsent: true,
           damageConsent: true,
-        },
+        } as any,
       });
       if (!created?.documentId || !created.receiptNo) {
         throw new Error('Test request was saved without a receipt number.');
@@ -362,13 +1047,9 @@ function asRecord(body: unknown) {
   return body as Record<string, unknown>;
 }
 
-function dateOnly(value: unknown) {
-  if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    return seoulStamp(value).iso;
-  }
-  if (typeof value === 'string') {
-    const match = value.match(/^(\d{4}-\d{2}-\d{2})/);
-    return match ? match[1] : '';
-  }
-  return '';
+function parsePositiveInt(value: unknown, fallback: number) {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const parsed = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return parsed;
 }
