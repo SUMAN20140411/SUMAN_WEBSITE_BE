@@ -77,8 +77,10 @@ const config = ({
           "Authorization",
           "Origin",
           "Accept",
-          "x-inquiry-admin-password"
+          "x-inquiry-admin-password",
+          "x-test-request-admin-password"
         ],
+        expose: ["Content-Disposition"],
         keepHeaderOnError: true
       }
     },

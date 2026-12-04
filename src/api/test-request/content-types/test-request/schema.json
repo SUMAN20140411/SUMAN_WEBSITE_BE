@@ -23,13 +23,36 @@
     },
     "status": {
       "type": "enumeration",
-      "enum": ["received", "in_progress", "completed", "cancelled"],
+      "enum": [
+        "received",
+        "sample_received",
+        "in_progress",
+        "on_hold",
+        "completed",
+        "cancelled"
+      ],
       "default": "received",
       "required": true
     },
     "receivedDate": {
       "type": "date",
       "required": true
+    },
+    "sampleReceivedDate": {
+      "type": "date",
+      "required": false
+    },
+    "confirmedCompletionDate": {
+      "type": "date",
+      "required": false
+    },
+    "completedDate": {
+      "type": "date",
+      "required": false
+    },
+    "statusHistory": {
+      "type": "json",
+      "required": false
     },
     "locale": {
       "type": "enumeration",
@@ -67,6 +90,12 @@
       "allowedTypes": ["images", "files"]
     },
     "applicationFiles": {
+      "type": "media",
+      "multiple": true,
+      "required": false,
+      "allowedTypes": ["images", "files"]
+    },
+    "resultFiles": {
       "type": "media",
       "multiple": true,
       "required": false,
