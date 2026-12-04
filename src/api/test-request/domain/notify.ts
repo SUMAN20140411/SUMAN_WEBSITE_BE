@@ -1,7 +1,34 @@
 import type { Core } from '@strapi/strapi';
+import type { TestRequestStatus } from './admin';
+import type { Locale } from './messages';
 import type { IntakeData } from './validate';
 
 type Notifier = Pick<Core.Strapi, 'plugin' | 'log'>;
+
+export type EmailDeliveryResult = {
+  sent: boolean;
+  skipped?: boolean;
+  error?: string;
+};
+
+const STATUS_LABELS: Record<Locale, Record<TestRequestStatus, string>> = {
+  ko: {
+    received: '접수',
+    sample_received: '시료 수령',
+    in_progress: '시험 중',
+    on_hold: '보류',
+    completed: '완료',
+    cancelled: '취소',
+  },
+  en: {
+    received: 'Received',
+    sample_received: 'Sample received',
+    in_progress: 'In progress',
+    on_hold: 'On hold',
+    completed: 'Completed',
+    cancelled: 'Cancelled',
+  },
+};
 
 export type RequestNotice = {
   documentId: string;
@@ -120,6 +147,152 @@ async function sendManagerEmail(strapi: Notifier, notice: RequestNotice) {
   });
 }
 
+export async function sendStatusUpdateEmail(
+  strapi: Notifier,
+  params: {
+    to: string;
+    locale: Locale;
+    receiptNo: string;
+    status: TestRequestStatus;
+    confirmedCompletionDate?: string;
+    sampleReceivedDate?: string;
+    completedDate?: string;
+  }
+): Promise<EmailDeliveryResult> {
+  const link = statusLink(params.receiptNo, strapi);
+  const label = STATUS_LABELS[params.locale][params.status];
+  const english = params.locale === 'en';
+
+  const subject = english
+    ? `[SUMAN] Test request status updated (${params.receiptNo})`
+    : `[수만] 시험 진행 상태가 업데이트되었습니다 (${params.receiptNo})`;
+
+  const lines = english
+    ? [
+        'Your test request status has been updated.',
+        '',
+        `Receipt number: ${params.receiptNo}`,
+        `Current status: ${label}`,
+        params.sampleReceivedDate ? `Sample received date: ${params.sampleReceivedDate}` : '',
+        params.confirmedCompletionDate
+          ? `Confirmed completion date: ${params.confirmedCompletionDate}`
+          : '',
+        params.completedDate ? `Completed date: ${params.completedDate}` : '',
+        '',
+        'Check the latest progress using the link below:',
+        link || 'The progress page link is not configured yet.',
+      ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    : [
+        '의뢰하신 시험의 진행 상태가 업데이트되었습니다.',
+        '',
+        `접수 번호: ${params.receiptNo}`,
+        `현재 상태: ${label}`,
+        params.sampleReceivedDate ? `시료 수령일: ${params.sampleReceivedDate}` : '',
+        params.confirmedCompletionDate ? `확정 완료 예정일: ${params.confirmedCompletionDate}` : '',
+        params.completedDate ? `시험 완료일: ${params.completedDate}` : '',
+        '',
+        '아래 링크에서 접수 번호와 비밀번호로 상세 진행 상황을 확인하실 수 있습니다.',
+        link || '진행 확인 링크가 아직 설정되지 않았습니다.',
+      ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''));
+
+  return deliver(strapi, {
+    to: params.to,
+    subject,
+    text: lines.join('\n'),
+    receiptNo: params.receiptNo,
+  });
+}
+
+export async function sendResultsUploadedEmail(
+  strapi: Notifier,
+  params: {
+    to: string;
+    locale: Locale;
+    receiptNo: string;
+    fileNames: string[];
+  }
+): Promise<EmailDeliveryResult> {
+  const link = statusLink(params.receiptNo, strapi);
+  const english = params.locale === 'en';
+  const subject = english
+    ? `[SUMAN] Test results uploaded (${params.receiptNo})`
+    : `[수만] 시험 결과 파일이 등록되었습니다 (${params.receiptNo})`;
+
+  const lines = english
+    ? [
+        'Test result files have been uploaded for your request.',
+        '',
+        `Receipt number: ${params.receiptNo}`,
+        `Uploaded files: ${params.fileNames.join(', ')}`,
+        '',
+        'Download the result files on the progress lookup page using your receipt number and password:',
+        link || 'The progress page link is not configured yet.',
+      ]
+    : [
+        '의뢰하신 시험의 결과 파일이 등록되었습니다.',
+        '',
+        `접수 번호: ${params.receiptNo}`,
+        `등록 파일: ${params.fileNames.join(', ')}`,
+        '',
+        '아래 링크에서 접수 번호와 비밀번호를 입력하여 결과 파일을 다운로드하실 수 있습니다.',
+        link || '진행 확인 링크가 아직 설정되지 않았습니다.',
+      ];
+
+  return deliver(strapi, {
+    to: params.to,
+    subject,
+    text: lines.join('\n'),
+    receiptNo: params.receiptNo,
+  });
+}
+
+export async function sendPasswordResetEmail(
+  strapi: Notifier,
+  params: {
+    to: string;
+    locale: Locale;
+    receiptNo: string;
+    password: string;
+  }
+): Promise<EmailDeliveryResult> {
+  const link = statusLink(params.receiptNo, strapi);
+  const english = params.locale === 'en';
+  const subject = english
+    ? `[SUMAN] Test request lookup password re-issued (${params.receiptNo})`
+    : `[수만] 시험 진행 조회 비밀번호가 재발급되었습니다 (${params.receiptNo})`;
+
+  const lines = english
+    ? [
+        'A new lookup password has been issued for your test request.',
+        '',
+        `Receipt number: ${params.receiptNo}`,
+        `New password: ${params.password}`,
+        '',
+        'Use the link below with your receipt number and the new password to check progress and download results:',
+        link || 'The progress page link is not configured yet.',
+        '',
+        'Your previous password is no longer valid.',
+      ]
+    : [
+        '시험 진행 조회 비밀번호가 새로 발급되었습니다.',
+        '',
+        `접수 번호: ${params.receiptNo}`,
+        `새 비밀번호: ${params.password}`,
+        '',
+        '아래 링크에서 접수 번호와 새 비밀번호로 진행 조회 및 결과 파일 다운로드가 가능합니다.',
+        link || '진행 확인 링크가 아직 설정되지 않았습니다.',
+        '',
+        '기존 비밀번호는 더 이상 사용할 수 없습니다.',
+      ];
+
+  return deliver(strapi, {
+    to: params.to,
+    subject,
+    text: lines.join('\n'),
+    receiptNo: params.receiptNo,
+  });
+}
+
 async function deliver(
   strapi: Notifier,
   message: {
@@ -128,12 +301,12 @@ async function deliver(
     text: string;
     receiptNo: string;
   }
-) {
+): Promise<EmailDeliveryResult> {
   const host = (process.env.SMTP_HOST || '').trim();
   const from = (process.env.SMTP_DEFAULT_FROM || '').trim();
   if (!host || !from) {
     logSkipped(strapi, message, !host ? 'SMTP_HOST' : 'SMTP_DEFAULT_FROM');
-    return;
+    return { sent: false, skipped: true };
   }
 
   try {
@@ -144,11 +317,13 @@ async function deliver(
       text: message.text,
       html: textToHtml(message.text),
     });
+    return { sent: true };
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'unknown error';
     strapi.log.error(
       `Test request email for ${message.receiptNo} to ${message.to} failed: ${reason}`
     );
+    return { sent: false, error: reason };
   }
 }
 

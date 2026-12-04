@@ -6,6 +6,8 @@ import type { Failure } from './validate';
 
 export const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 export const MAX_APPLICATION_FILES = 5;
+export const MAX_RESULT_FILE_SIZE_BYTES = 20 * 1024 * 1024;
+export const MAX_RESULT_FILES = 10;
 
 export const BUSINESS_REG_EXTENSIONS = new Set([
   '.pdf',
@@ -32,6 +34,11 @@ export const APPLICATION_EXTENSIONS = new Set([
   '.hwp',
   '.hwpx',
   '.zip',
+]);
+
+export const RESULT_EXTENSIONS = new Set([
+  ...APPLICATION_EXTENSIONS,
+  '.csv',
 ]);
 
 export type UploadedTempFile = {
@@ -126,13 +133,15 @@ function validateFileEntry(
   file: UploadedTempFile,
   allowedExtensions: Set<string>,
   fallbackName: string,
-  fail: (key: MessageKey) => Failure
+  fail: (key: MessageKey) => Failure,
+  maxBytes = MAX_FILE_SIZE_BYTES,
+  tooLargeKey: MessageKey = 'fileTooLarge'
 ): { ok: true; value: PreparedUploadFile } | Failure {
   if (!Number.isFinite(file.size) || file.size <= 0) {
     return fail('fileEmpty');
   }
-  if (file.size > MAX_FILE_SIZE_BYTES) {
-    return fail('fileTooLarge');
+  if (file.size > maxBytes) {
+    return fail(tooLargeKey);
   }
 
   const safeName = sanitizeFilename(file.originalFilename, fallbackName);
@@ -204,6 +213,90 @@ export function validateIntakeFiles(
       applicationFiles: preparedApps,
     },
   };
+}
+
+/**
+ * Validates multipart upload files for admin test result uploads.
+ */
+export function validateResultFiles(
+  rawFiles: Record<string, unknown> | undefined,
+  existingCount: number,
+  locale: Locale
+): { ok: true; value: PreparedUploadFile[] } | Failure {
+  const fail = (key: MessageKey): Failure => ({
+    ok: false,
+    status: 400,
+    message: message(locale, key),
+  });
+
+  const list = [
+    ...normalizeTempFiles(rawFiles?.resultFiles),
+    ...normalizeTempFiles(rawFiles?.files),
+  ];
+  if (list.length === 0) return fail('resultFilesRequired');
+  if (existingCount + list.length > MAX_RESULT_FILES) {
+    return fail('resultFilesTooMany');
+  }
+
+  const prepared: PreparedUploadFile[] = [];
+  for (let index = 0; index < list.length; index += 1) {
+    const checked = validateFileEntry(
+      list[index],
+      RESULT_EXTENSIONS,
+      `result_${existingCount + index + 1}`,
+      fail,
+      MAX_RESULT_FILE_SIZE_BYTES,
+      'resultFileTooLarge'
+    );
+    if (!checked.ok) return checked as Failure;
+    prepared.push(checked.value);
+  }
+
+  return { ok: true, value: prepared };
+}
+
+/**
+ * Builds an RFC 5987 Content-Disposition header value that preserves UTF-8 filenames (e.g., Korean).
+ */
+export function buildContentDisposition(rawFilename: string): string {
+  const safeName = sanitizeFilename(rawFilename, 'download');
+  const asciiFallback =
+    safeName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
+  const encoded = encodeURIComponent(safeName).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+export type ResolvedDownload =
+  | { kind: 'local'; absolutePath: string }
+  | { kind: 'remote'; url: string };
+
+/**
+ * Resolves a Strapi media record's URL to either a safe local path inside `public/` or a remote HTTP(S) URL.
+ */
+export function resolveDownloadTarget(
+  publicDir: string,
+  fileUrl: string | null | undefined
+): ResolvedDownload | null {
+  const trimmed = (fileUrl || '').trim();
+  if (!trimmed) return null;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return { kind: 'remote', url: trimmed };
+  }
+
+  const relative = trimmed.replace(/^\/+/, '');
+  const root = path.resolve(publicDir);
+  const resolved = path.resolve(root, relative);
+  if (!resolved.startsWith(`${root}${path.sep}`)) {
+    return null;
+  }
+  if (!fs.existsSync(resolved)) {
+    return null;
+  }
+  return { kind: 'local', absolutePath: resolved };
 }
 
 /**
