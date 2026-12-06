@@ -69,6 +69,13 @@ type EquipmentRow = {
   documentId?: string;
   name?: string | null;
   locale?: string | null;
+  publishedAt?: string | Date | null;
+};
+
+type EquipmentConnectionTarget = {
+  documentId: string;
+  locale?: string;
+  status: 'draft' | 'published';
 };
 
 type SavedRequest = {
@@ -153,7 +160,7 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
 
     const password = generatePassword();
     const passwordHash = hashPassword(password);
-    const saved = await createRequest(strapi, validated.value, passwordHash);
+    const saved = await createRequest(strapi, validated.value, passwordHash, equipment.targets);
     if (!saved.ok) return saved;
 
     const attached = await attachRequestFiles(
@@ -323,6 +330,7 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
     const rows = (await strapi.documents(UID).findMany({
       populate: SUMMARY_POPULATE as any,
     })) as unknown as AdminRequestRow[];
+    await hydrateMissingEquipments(strapi, rows);
 
     const counts: Record<'total' | TestRequestStatus, number> = {
       total: rows.length,
@@ -828,20 +836,58 @@ async function findAdminRow(
 ): Promise<AdminRequestRow | null> {
   const trimmed = (documentId || '').trim();
   if (!trimmed) return null;
-  const row = await strapi.documents(UID).findOne({
+  const row = (await strapi.documents(UID).findOne({
     documentId: trimmed,
     populate: DETAIL_POPULATE as any,
-  });
-  return (row as unknown as AdminRequestRow | null) ?? null;
+  })) as unknown as AdminRequestRow | null;
+  if (!row) return null;
+  await hydrateMissingEquipments(strapi, [row]);
+  return row;
+}
+
+async function hydrateMissingEquipments(strapi: Core.Strapi, rows: AdminRequestRow[]) {
+  const missing = rows.filter(
+    (row) => row.documentId && (!Array.isArray(row.test_equipments) || row.test_equipments.length === 0)
+  );
+  if (missing.length === 0) return;
+
+  const fallbackRows = (await strapi.db.query(UID).findMany({
+    where: {
+      documentId: { $in: missing.map((row) => row.documentId as string) },
+    },
+    select: ['documentId'],
+    populate: {
+      test_equipments: {
+        select: ['documentId', 'name', 'locale'],
+      },
+    },
+  })) as Array<{
+    documentId?: string;
+    test_equipments?: AdminRequestRow['test_equipments'];
+  }>;
+
+  const byDocId = new Map<string, AdminRequestRow['test_equipments']>();
+  for (const entry of fallbackRows) {
+    if (entry.documentId && Array.isArray(entry.test_equipments) && entry.test_equipments.length > 0) {
+      byDocId.set(entry.documentId, entry.test_equipments);
+    }
+  }
+
+  for (const row of missing) {
+    if (!row.documentId) continue;
+    const equipments = byDocId.get(row.documentId);
+    if (equipments?.length) {
+      row.test_equipments = equipments;
+    }
+  }
 }
 
 async function publishedEquipment(strapi: Core.Strapi, equipmentIds: string[]) {
   const rows = (await strapi.db.query(EQUIPMENT_UID).findMany({
     where: {
       documentId: { $in: equipmentIds },
-      publishedAt: { $notNull: true },
     },
-    select: ['documentId', 'name', 'locale'],
+    select: ['documentId', 'name', 'locale', 'publishedAt'],
   })) as EquipmentRow[];
 
   const byId = new Map<string, EquipmentRow[]>();
@@ -853,12 +899,41 @@ async function publishedEquipment(strapi: Core.Strapi, equipmentIds: string[]) {
   });
 
   const names: string[] = [];
+  const targets: EquipmentConnectionTarget[] = [];
   for (const id of equipmentIds) {
-    const matches = byId.get(id);
-    if (!matches?.length) return { ok: false as const };
-    names.push(preferredName(matches) || id);
+    const matches = byId.get(id) ?? [];
+    const published = matches.filter((row) => row.publishedAt != null);
+    if (!published.length) return { ok: false as const };
+
+    const chosenPublished = preferredRow(published);
+    names.push(chosenPublished?.name?.trim() || preferredName(published) || id);
+
+    const drafts = matches.filter((row) => row.publishedAt == null);
+    const chosenDraft =
+      (chosenPublished?.locale
+        ? drafts.find((row) => row.locale === chosenPublished.locale)
+        : undefined) ?? preferredRow(drafts);
+
+    const targetRow = chosenDraft ?? chosenPublished;
+    const targetLocale = targetRow?.locale?.trim() || undefined;
+    targets.push({
+      documentId: id,
+      ...(targetLocale ? { locale: targetLocale } : {}),
+      status: chosenDraft ? 'draft' : 'published',
+    });
   }
-  return { ok: true as const, names };
+  return { ok: true as const, names, targets };
+}
+
+function preferredRow(rows: EquipmentRow[]) {
+  const ranked = [...rows].sort((left, right) => {
+    const rankDiff = localeRank(left.locale) - localeRank(right.locale);
+    if (rankDiff !== 0) return rankDiff;
+    const leftNamed = left.name?.trim() ? 0 : 1;
+    const rightNamed = right.name?.trim() ? 0 : 1;
+    return leftNamed - rightNamed;
+  });
+  return ranked[0];
 }
 
 function preferredName(rows: EquipmentRow[]) {
@@ -875,7 +950,8 @@ function localeRank(locale?: string | null) {
 async function createRequest(
   strapi: Core.Strapi,
   value: IntakeData,
-  passwordHash: string
+  passwordHash: string,
+  equipmentTargets: EquipmentConnectionTarget[]
 ): Promise<{ ok: true; receiptNo: string; documentId: string } | Failure> {
   const receivedDate = seoulStamp().iso;
   const receiptNumbers = strapi.service(UID) as { nextReceiptNo: () => Promise<string> };
@@ -898,9 +974,10 @@ async function createRequest(
           statusHistory: initialHistory,
           locale: value.locale,
           test_equipments: {
-            connect: value.equipmentIds.map((documentId) => ({
-              documentId,
-              status: 'published',
+            connect: equipmentTargets.map((target) => ({
+              documentId: target.documentId,
+              ...(target.locale ? { locale: target.locale } : {}),
+              status: target.status,
             })),
           },
           sample: value.sample,
